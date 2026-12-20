@@ -62,6 +62,7 @@ nav button[aria-pressed=true] { background: var(--text); color: var(--panel); bo
 <body>
 <header>
   <strong>Mail.ru Cloud or already in Photos?</strong>
+  <span class="counts" id="saveStatus" role="status"></span>
   <span class="spacer"></span>
   <nav id="tabs" aria-label="Which pairs to show"></nav>
   <button id="prev">← Previous</button>
@@ -82,6 +83,7 @@ const MOST_ROWS = 6;
 const TABS = [["open", "To decide", r => !r.choice], ["skip", "Marked “already there”", r => r.choice === "skip"],
               ["import", "Marked import", r => r.choice === "import"], ["all", "All", () => true]];
 let tab = "open", rows = [], view = [], start = 0, pageSize = 1, focus = 0;
+let pendingSaves = 0;
 const $ = id => document.getElementById(id);
 
 function make(tag, props = {}, ...children) {
@@ -171,13 +173,19 @@ function render() {
   const cards = onPage();
   focus = Math.min(focus, Math.max(0, cards.length - 1));
   renderTabs();
+  $("saveStatus").textContent = pendingSaves ? "Saving choices…" : "";
   $("pageNo").textContent = view.length ? `Screen ${Math.ceil(start / pageSize) + 1} of ${Math.ceil(view.length / pageSize)}` : "";
   $("prev").disabled = start === 0;
   $("next").disabled = !hasNext();
   $("allSkip").disabled = !cards.some(canMarkInBulk);
   $("cards").replaceChildren(...cards.map(card));
-  if (!cards.length) $("cards").replaceChildren(make("div", { className: "done", style: "grid-column: 1 / -1",
-    textContent: tab === "open" ? "Everything is decided. Press Ctrl-C in the terminal, then run ./mdisk import." : "No files here." }));
+  if (!cards.length) {
+    let message = "No files here.";
+    if (tab === "open") {
+      message = pendingSaves ? "" : "Everything is decided. Press Ctrl-C in the terminal, then run ./mdisk import.";
+    }
+    $("cards").replaceChildren(make("div", { className: "done", style: "grid-column: 1 / -1", textContent: message }));
+  }
 }
 
 function setFocus(index) {
@@ -217,17 +225,42 @@ function goTo(newStart, newFocus = 0) {
   scrollTo(0, 0);
 }
 
-async function decide(targets, choice) {
-  const before = targets.map(r => [r.choice, r.by]);
-  targets.forEach(r => { r.choice = choice; r.by = "owner"; });
+const pendingChoices = new WeakMap();
+let saving = Promise.resolve();
+
+function decide(targets, choice) {
+  pendingSaves++;
+  const updates = targets.map(row => {
+    const saved = pendingChoices.get(row) ?? { choice: row.choice, by: row.by, pending: 0 };
+    pendingChoices.set(row, saved);
+    saved.pending++;
+    row.choice = choice;
+    row.by = "owner";
+    return [row, saved];
+  });
   render();
-  try {
-    await post("decide", { keys: targets.map(r => r.key), choice });
-  } catch (error) {
-    targets.forEach((r, i) => [r.choice, r.by] = before[i]);
-    render();
-    say(`Not saved: ${error.message}${error instanceof TypeError ? ". Is ./mdisk review still running?" : ""}`);
-  }
+  saving = saving.then(async () => {
+    try {
+      await post("decide", { keys: targets.map(r => r.key), choice });
+      for (const [, saved] of updates) {
+        saved.choice = choice;
+        saved.by = "owner";
+      }
+    } catch (error) {
+      say(`Not saved: ${error.message}${error instanceof TypeError ? ". Is ./mdisk review still running?" : ""}`);
+    } finally {
+      pendingSaves--;
+      for (const [row, saved] of updates) {
+        if (--saved.pending === 0) {
+          row.choice = saved.choice;
+          row.by = saved.by;
+          pendingChoices.delete(row);
+        }
+      }
+      if (tab === "open" && !view.length && rows.some(row => !row.choice)) chooseView();
+      else render();
+    }
+  });
 }
 
 async function openSide(row, side) {

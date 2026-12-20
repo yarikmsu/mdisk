@@ -1,9 +1,15 @@
 """Reads the Photos library, with the burst frames that osxphotos leaves out."""
 
+from dataclasses import dataclass
 from typing import Iterable
 
 from ydisk import library
 from ydisk.library import LibItem
+
+
+@dataclass(frozen=True)
+class PhotoItem(LibItem):
+    incloud: bool | None = None  # None if the item isn't part of iCloud Photos
 
 
 def with_hidden_frames(photos: Iterable) -> list:
@@ -17,8 +23,9 @@ def with_hidden_frames(photos: Iterable) -> list:
     return list(found.values())
 
 
-def load_library() -> list[LibItem]:
-    return [item for item in map(library.to_lib_item, with_hidden_frames(library._all_photos())) if item]
+def load_library() -> list[PhotoItem]:
+    return [PhotoItem(**vars(item), incloud=photo.incloud)
+            for photo in with_hidden_frames(library._all_photos()) if (item := library.to_lib_item(photo))]
 
 
 def by_uuid(uuids: list[str]) -> list:

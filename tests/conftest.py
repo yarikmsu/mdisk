@@ -9,8 +9,8 @@ import pytest
 from PIL import Image, ImageDraw
 
 from mdisk.cloud import CloudError, CloudFile, list_cloud
+from mdisk.photos import PhotoItem
 from ydisk import library, paths
-from ydisk.library import LibItem
 
 T = datetime(2019, 5, 28, 11, 33, 21)
 
@@ -46,10 +46,10 @@ def listed(*rows) -> list[CloudFile]:
     return list_cloud(rclone=lambda args: json.dumps(answer))
 
 
-def item(**overrides) -> LibItem:
-    fields = dict(uuid="UUID", capture=T, size=1000, fingerprint="FP", kind="photo", name="IMG_0001.JPG")
+def item(**overrides) -> PhotoItem:
+    fields = dict(uuid="UUID", capture=T, size=1000, fingerprint="FP", kind="photo", name="IMG_0001.JPG", incloud=True)
     fields.update(overrides)
-    return LibItem(**fields)
+    return PhotoItem(**fields)
 
 
 def cloud_file(content: bytes, **overrides) -> CloudFile:

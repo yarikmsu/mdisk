@@ -6,7 +6,7 @@ import os
 import shutil
 from pathlib import Path
 from stat import S_ISREG
-from typing import Iterable, Iterator
+from typing import Collection, Iterable, Iterator
 
 from mdisk.cloud import REMOTE, TINY, CloudError, CloudFile, MdiskError, mailru_hash, run_rclone
 from ydisk.library import fingerprint_file
@@ -37,8 +37,18 @@ def local_copy(out: Path, f: CloudFile) -> Path:
     return out / "files" / folder / f.name
 
 
-def discard(out: Path, f: CloudFile) -> None:
+def staged_name(out: Path, f: CloudFile) -> str:
+    return str(local_copy(out, f)).casefold()
+
+
+def held_downloads(out: Path, files: Iterable[CloudFile], ledger: Ledger) -> set[str]:
+    return {staged_name(out, f) for f in files if not ledger.done(f.key)}
+
+
+def discard(out: Path, f: CloudFile, *, keep: Collection[str] = ()) -> None:
     """Removes this tool's own download."""
+    if keep and staged_name(out, f) in keep:
+        return
     path = local_copy(out, f)
     path.unlink(missing_ok=True)
     with contextlib.suppress(OSError):  # not there, or another Cloud file has the same content
@@ -111,7 +121,7 @@ def note(f: CloudFile, problem: str, ledger: Ledger) -> None:
     elif status == RECOVERY_PENDING:
         if detail or ledger.detail(key).startswith(DOWNLOAD_ERROR):
             ledger.record(key, RECOVERY_PENDING, detail or RECOVERY_DETAIL)
-    elif status == DRIVE_FALLBACK:
+    elif drive_only(key, ledger):
         if detail or ledger.detail(key).startswith(DOWNLOAD_ERROR):
             ledger.record(key, DRIVE_FALLBACK, detail)
     else:
@@ -134,7 +144,7 @@ def download_failed(key: str, ledger: Ledger) -> bool:
 
 
 def drive_only(key: str, ledger: Ledger) -> bool:
-    return ledger.status(key) in (DRIVE_RESTORE, DRIVE_FALLBACK)
+    return ledger.status(key) in (DRIVE_RESTORE, DRIVE_FALLBACK, "conflict", "excluded")
 
 
 def import_may_have_run(key: str, ledger: Ledger) -> bool:
@@ -171,17 +181,20 @@ def download(out: Path, files: list[CloudFile], ledger: Ledger, rclone=run_rclon
     shutil.rmtree(out / "incoming")
 
 
-def settle_known(out: Path, files: list[CloudFile], fingerprints: dict[str, str], ledger: Ledger) -> int:
+def settle_known(out: Path, files: list[CloudFile], fingerprints: dict[str, str], ledger: Ledger, *,
+                 waiting: Iterable[CloudFile] = ()) -> int:
     """Files the library has, byte for byte, need no import. One that a stopped import brought there itself
     still has to go into its albums."""
     here = [f for f in files if is_downloaded(out, f)]
-    settled = 0
+    settled = []
     for f, fingerprint in zip(here, run_parallel(lambda f: fingerprint_file(local_copy(out, f)), here, WORKERS)):
         if (uuid := fingerprints.get(fingerprint)) and is_good_download(out, f):
             ledger.record(f.key, "unfiled" if import_may_have_run(f.key, ledger) else "identical", uuid)
-            discard(out, f)
-            settled += 1
-    return settled
+            settled.append(f)
+    keep = held_downloads(out, waiting, ledger)
+    for f in settled:
+        discard(out, f, keep=keep)
+    return len(settled)
 
 
 def reopen_deleted(ledger: Ledger, library_uuids: set[str]) -> int:

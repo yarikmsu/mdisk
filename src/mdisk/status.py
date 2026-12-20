@@ -1,19 +1,20 @@
 """What became of each file, and whether this Mac is ready."""
 
 import shutil
+from collections import defaultdict
 from pathlib import Path
 from typing import Iterator
 
 from mdisk import cloud
 from mdisk.cloud import CloudError, CloudFile
-from mdisk.decisions import choices
+from mdisk.decisions import choices, valid_decisions
 from mdisk.fetch import (DRIVE_DONE, DRIVE_FALLBACK, DRIVE_RESTORE, RECOVERY_PENDING, drive_copy_present, drive_restore,
                          is_downloaded)
-from mdisk.rules import Plan
+from mdisk.photos import PhotoItem
+from mdisk.rules import Plan, recheck_copies, recorded_imports
 from mdisk.tables import write_table
 from ydisk import library, paths
 from ydisk.drive_cmd import _package_of, upload_problem
-from ydisk.library import LibItem
 from ydisk.space import SAFETY_MARGIN, human
 from ydisk.state import Ledger
 
@@ -25,6 +26,7 @@ BY_PLAN = {"copy": "copy in the Cloud"}
 TROUBLE = {"failed": "failed", "dateless": "no date", "unplayable": "not playable",
            RECOVERY_PENDING: "interrupted import", DRIVE_FALLBACK: "for iCloud Drive"}
 PHOTO_GONE = "photo deleted"
+PHOTO_NOT_UPLOADED = "iCloud Photos upload unfinished"
 DRIVE_MISSING = "iCloud Drive copy missing or changed"
 DRIVE_NOT_UPLOADED = "iCloud Drive upload unfinished"
 BY_CHOICE = {"import": "to import", "": "to decide", None: "to download"}
@@ -37,25 +39,49 @@ def outcome(p: Plan, ledger: Ledger, choice: str | None) -> str:
             or TROUBLE.get(status) or BY_CHOICE[choice])
 
 
-def outcomes(out: Path, plans: list[Plan], items: list[LibItem], ledger: Ledger) -> list[tuple[str, CloudFile, str]]:
-    chosen, uuids = choices(out, plans, items, ledger), {item.uuid for item in items}
+def outcomes(out: Path, plans: list[Plan], items: list[PhotoItem], ledger: Ledger) -> list[tuple[str, CloudFile, str]]:
+    plans = recheck_copies(plans, items, ledger)
+    by_uuid = {item.uuid: item for item in items}
+    decided = valid_decisions(out, plans, by_uuid, ledger)
+    chosen = choices(out, plans, items, ledger, decided=decided)
     chosen |= {p.file.key: "import" for p in plans if p.action == "drive" and is_downloaded(out, p.file)}
+    previous = defaultdict(list)
+    if any(p.from_previous_import for p in plans):
+        for key, uuid in recorded_imports(ledger, by_uuid).items():
+            problem = ("to import", uuid) if ledger.status(key) == "unfiled" else _photo_upload(by_uuid.get(uuid))
+            previous[key.rpartition("#")[2]].append(problem)
     found = []
     uploads = {}
     for p in plans:
         f = p.file
         status, detail = ledger.status(f.key), ledger.detail(f.key)
-        if status == "identical" and detail not in uuids:
+        choice = chosen.get(f.key)
+        photo_uuid = detail if status in ("imported", "identical") else ""
+        if choice == "skip":
+            photo_uuid = decided[f.key].lib_uuid
+        photo = by_uuid.get(photo_uuid)
+        if status == "identical" and photo is None:
             result, detail = PHOTO_GONE, "run ./mdisk match"
         elif status == DRIVE_RESTORE:
             destination, problem = drive_restore(f.key, ledger)
             result, detail = DRIVE_MISSING, problem or f"run ./mdisk fetch and import to restore it at {destination}"
         elif status in DRIVE_DONE:
             result, detail = _drive_outcome(f, Path(detail), paths.ICLOUD_DRIVE, uploads)
+        elif problem := _photo_upload(photo):
+            result, detail = problem
+        elif p.from_previous_import and (problems := previous[f.key.rpartition("#")[2]]) and all(problems):
+            result, detail = problems[0]
         else:
-            result = outcome(p, ledger, chosen.get(f.key))
+            result = outcome(p, ledger, choice)
         found.append((result, f, detail))
     return found
+
+
+def _photo_upload(photo: PhotoItem | None) -> tuple[str, str] | None:
+    if photo is not None and photo.incloud is not True:
+        why = "waiting to sync to iCloud Photos" if photo.incloud is False else "iCloud Photos has no sync status for this item"
+        return PHOTO_NOT_UPLOADED, f"{why} ({photo.uuid})"
+    return None
 
 
 def _drive_outcome(f: CloudFile, destination: Path, root: Path,

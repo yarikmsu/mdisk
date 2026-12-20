@@ -27,6 +27,7 @@ Each step can be stopped with Ctrl-C and run again; it continues where it stoppe
 
 After an import, run `list`, `match` and `status` again: every file should be accounted for.
 Drive copies with uploads still pending or failed stay in `out/left.csv` with the reason reported by macOS.
+Photos items that haven't synced to iCloud also stay in `out/left.csv`.
 If a recorded iCloud Drive copy goes missing or changes size, `status` lists it in `out/left.csv`.
 Run `fetch` and `import --apply` to restore it to its recorded Drive destination. Move any replacement at
 that destination aside first.

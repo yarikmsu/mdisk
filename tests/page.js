@@ -45,12 +45,24 @@ document.getElementById("cards");
 const photo = (n, more = {}) => ({ n, key: `k${n}`, name: `${n}.JPG`, folder: "", kind: "photo", size: 1, pixels: 100, shown: "",
   library: { name: "x", shown: "", size: 1, pixels: 100 }, has_cloud: true, has_library: true, mean: 0, same: true,
   bigger: false, single_frame: true, choice: "", by: "", ...more });
+const scenario = process.argv[3];
 const rows = {
   bulk: [photo(0), photo(1, { kind: "video", pixels: null, bigger: true, single_frame: false }),
          photo(2, { pixels: null, bigger: true }), photo(3, { single_frame: false }), photo(4, { same: false })],
-}[process.argv[3]] ?? Array.from({ length: 12 }, (_, n) => photo(n));
+  saving: [photo(0)],
+}[scenario] ?? Array.from({ length: 12 }, (_, n) => photo(n));
+let releaseFirst, saves = 0;
 const fetch = async (path, options) => {
-  if (options) { const body = JSON.parse(options.body); sent.push([path, body.keys ?? body.n, body.choice ?? body.side]); }
+  if (options) {
+    const body = JSON.parse(options.body);
+    if (["ordered", "saveFailure", "saving"].includes(scenario) && ++saves === 1) {
+      await new Promise(resolve => { releaseFirst = resolve; });
+    }
+    sent.push([path, body.keys ?? body.n, body.choice ?? body.side]);
+    if (scenario === "saveFailure" && saves === 2 && body.choice === "") {
+      return { ok: false, json: async () => ({ error: "Could not save" }) };
+    }
+  }
   return { ok: true, json: async () => path === "rows" ? rows : { ok: true } };
 };
 
@@ -68,6 +80,10 @@ const scenarios = {
   picture() { inside(cards()[3], c => c.classList.contains("pic")).click(); press("x"); press("d"); },
   button() { inside(cards()[4], c => c.textContent === "Open in Photos").click(); press("d"); },
   marked() { inside(cards()[2], c => c.textContent === "Import").click(); press("u"); },
+  saving() {
+    press("d");
+    ids.tabs.children.find(tab => tab.textContent.startsWith("To decide")).click();
+  },
   resize() {
     for (let n = 0; n < 4; n++) press("ArrowRight");
     Object.assign(window, { innerWidth: 800, innerHeight: 300 });
@@ -76,4 +92,15 @@ const scenarios = {
     press("d");
   },
 };
-setImmediate(() => { scenarios[process.argv[3]](); setImmediate(() => console.log(JSON.stringify(sent))); });
+const saveStatus = () => [ids.saveStatus?.textContent, cards()[0].textContent.includes("Press Ctrl-C")];
+setImmediate(() => {
+  (scenarios[scenario] ?? scenarios.marked)();
+  setImmediate(() => {
+    const pending = scenario === "saving" ? saveStatus() : [];
+    releaseFirst?.();
+    setImmediate(() => {
+      if (scenario === "saving") console.log(JSON.stringify([...pending, ...saveStatus()]));
+      else console.log(JSON.stringify(scenario === "saveFailure" ? rows[2].choice : sent));
+    });
+  });
+});

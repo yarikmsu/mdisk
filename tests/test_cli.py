@@ -236,6 +236,32 @@ def test_status_waits_for_drive_sync_without_reopening_local_copy(tmp_path, monk
     assert not left(tmp_path)
 
 
+@pytest.mark.parametrize("synced", [False, None])
+def test_status_waits_for_photos_sync(tmp_path, monkeypatch, capsys, synced):
+    imported, exact, reviewed = [cloud_file(CONTENT + bytes([n]), path=f"{n}.JPG") for n in range(3)]
+    alias = cloud_file(CONTENT + bytes([0]), path="Alias/renamed.JPG")
+    files = [imported, exact, reviewed, alias]
+    save_list(tmp_path, files)
+    state = Ledger(tmp_path / "state.csv")
+    state.record(imported.key, "imported", "IMPORTED")
+    state.record(exact.key, "identical", "EXACT")
+    write(local_copy(tmp_path, reviewed), CONTENT + bytes([2]))
+    decisions.decide(tmp_path, reviewed.key, "skip", "owner", "REVIEWED")
+
+    def library_items():
+        return [item(uuid=uuid, incloud=synced) for uuid in ["IMPORTED", "EXACT", "REVIEWED"]]
+
+    monkeypatch.setattr(photos, "load_library", library_items)
+    assert run(tmp_path, "match") == 0 and run(tmp_path, "status") == 0
+    assert set(left(tmp_path)) == {f.name for f in files}
+    assert {row["outcome"] for row in left(tmp_path).values()} == {status.PHOTO_NOT_UPLOADED}
+    assert all(("waiting to sync" if synced is False else "no sync status") in row["why"]
+               for row in left(tmp_path).values())
+    assert "Everything is accounted for" not in capsys.readouterr().out
+    synced = True
+    assert run(tmp_path, "status") == 0 and not left(tmp_path)
+
+
 def test_upgrade_keeps_known_imports_and_choices_before_replacing_the_list(tmp_path, monkeypatch):
     old = cloud_file(CONTENT, path="Trip/a.JPG")
     moved = cloud_file(CONTENT, path="New/a.JPG")

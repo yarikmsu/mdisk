@@ -51,8 +51,12 @@ class CloudFile(YFile):
 
     @property
     def album(self) -> str | None:
-        folder, slash, _ = self.local_path.partition("/")
-        return folder if slash and not self.in_camera_folder else None
+        return album_for(self.local_path)
+
+
+def album_for(path: str) -> str | None:
+    folder, slash, _ = path.partition("/")
+    return folder if slash and folder != CAMERA_FOLDER else None
 
 
 def mailru_hash(path: Path) -> str:

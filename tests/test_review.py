@@ -16,7 +16,7 @@ from mdisk.decisions import Decision, Pair, _save_pairs, decide, load_decisions
 from mdisk.fetch import local_copy
 from mdisk.pictures import LibPicture
 from mdisk.review import ReviewServer, run_review
-from mdisk.rules import Plan, save_plan
+from mdisk.rules import PREVIOUS_IMPORT, Plan, save_plan
 from ydisk.state import Ledger
 
 A = make_file(path="Camera Uploads/a.JPG", md5="a" * 40)
@@ -128,6 +128,26 @@ def test_a_choice_is_saved_as_the_owners(server, out):
     assert post(server, "decide", {"keys": [A.key, B.key], "choice": "skip"})[0] == 200
     assert load_decisions(out, ITEMS) == {A.key: Decision("skip", "owner", "UA"), B.key: Decision("skip", "owner", "UB")}
     assert rows_of(server)[0]["choice"] == "skip"
+
+
+def test_review_shows_the_item_an_existing_skip_was_based_on(out, photos):
+    decide(out, A.key, "skip", "owner", "UB")
+    photos.items["UB"] = replace(photos.items["UB"], name="The photo the owner chose")
+    with ReviewServer(out, photos) as httpd:
+        row, = [r for r in httpd.rows_json() if r["key"] == A.key]
+        assert row["choice"] == "skip" and row["mean"] is None
+        assert row["library"]["name"] == "The photo the owner chose"
+        assert httpd.picture("library", str(row["n"])) == photos.items["UB"].thumbnail
+        assert httpd.open(row["n"], "library") and photos.shown == ["UB"]
+        assert httpd.decide([A.key], "") and A.key not in httpd.decisions()
+
+
+def test_review_shows_new_pairs_after_an_unfiled_photo_disappears(out, photos):
+    original = replace(A, path="Old/a.JPG")
+    Ledger(out / "state.csv").record(original.key, "unfiled", "DELETED")
+    save_plan(out, [Plan(A, "copy", PREVIOUS_IMPORT), Plan(B, "fetch", ""), Plan(C, "fetch", "")])
+    with ReviewServer(out, photos) as httpd:
+        assert A.key in httpd.by_key
 
 
 def test_undo_takes_an_automatic_mark_back(server, out):
@@ -242,6 +262,9 @@ def test_a_row_tells_if_the_cloud_version_may_be_the_better_one(server):
     ("picture", [["decide", ["k3"], "skip"]]),  # D is about the pair whose picture was enlarged
     ("button", [["open", 4, "library"], ["decide", ["k4"], "skip"]]),
     ("marked", [["decide", ["k2"], "import"], ["decide", ["k2"], ""]]),
+    ("ordered", [["decide", ["k2"], "import"], ["decide", ["k2"], ""]]),
+    ("saveFailure", "import"),
+    ("saving", ["Saving choices…", False, "", True]),
     ("resize", [["decide", ["k4"], "skip"]])])
 def test_keys_decide_about_the_pair_the_owner_looks_at(scenario, sent):
     done = subprocess.run(["node", str(Path(__file__).with_name("page.js")), str(review.PAGE), scenario],

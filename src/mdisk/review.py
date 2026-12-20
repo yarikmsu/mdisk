@@ -14,7 +14,7 @@ from mdisk.cloud import CloudFile, load_list
 from mdisk.decisions import CHOICES, Decision, Pair, cloud_picture, decide_all, for_photos, load_pairs, valid_decisions
 from mdisk.fetch import local_copy
 from mdisk.pictures import LibPicture, pixels, single_frame
-from mdisk.rules import load_plan
+from mdisk.rules import load_plan, recheck_copies
 from ydisk.state import Ledger
 
 PAGE = Path(__file__).with_name("review.html")
@@ -54,18 +54,27 @@ class ReviewServer(ThreadingHTTPServer):
         self.plans = load_plan(out) if saved else []
         if not saved:
             load_list(out)  # report a missing Cloud listing before telling the owner to fetch
-        self.items = {item.uuid: item for item in lib.load_library()} if self.plans else {}
-        self.rows = self._load_rows(saved, sample)
+        items = lib.load_library() if self.plans else []
+        self.items = {item.uuid: item for item in items}
+        ledger = Ledger(out / "state.csv")
+        self.plans = recheck_copies(self.plans, items, ledger)
+        self.rows = self._load_rows(saved, sample, ledger)
         self.by_key = {row.file.key: row for row in self.rows}
         self.secret = secrets.token_urlsafe(16)
         super().__init__(("127.0.0.1", 0), _Handler)
 
-    def _load_rows(self, saved: dict[str, Pair], sample: int | None) -> list[Row]:
-        ledger = Ledger(self.out / "state.csv")
+    def _load_rows(self, saved: dict[str, Pair], sample: int | None, ledger: Ledger) -> list[Row]:
         files = {p.file.key: p.file for p in self.plans if for_photos(p, ledger)}
-        pairs = sorted((p for p in saved.values() if p.key in files), key=lambda p: (p.mean is None, p.mean or 0))
+        decided = valid_decisions(self.out, self.plans, self.items, ledger)
+        pairs = []
+        for key, pair in saved.items():
+            if key not in files:
+                continue
+            if (d := decided.get(key)) and d.choice == "skip" and d.lib_uuid != pair.lib_uuid:
+                pair = Pair(key, d.lib_uuid, None, None, None, True)
+            pairs.append(pair)
+        pairs.sort(key=lambda p: (p.mean is None, p.mean or 0))
         if sample is not None:
-            decided = valid_decisions(self.out, self.plans, self.items, ledger)
             pairs = _spread([p for p in pairs if p.key in decided and decided[p.key].by == "auto"], sample)
         shown = self.lib.pictures(sorted({p.lib_uuid for p in pairs})) if pairs else {}
         rows = []
@@ -89,6 +98,8 @@ class ReviewServer(ThreadingHTTPServer):
 
     def _row_json(self, n: int, row: Row, decision: Decision | None) -> dict:
         f, lib = row.file, row.lib
+        if decision and decision.choice == "skip" and decision.lib_uuid != row.pair.lib_uuid:
+            decision = None  # another review page may have saved a decision about a different item
         return {
             "n": n, "key": f.key, "name": f.name, "folder": f.local_path.rpartition("/")[0], "kind": f.kind,
             "size": f.size, "pixels": row.pixels, "shown": f"{f.capture:%Y-%m-%d %H:%M:%S} UTC" if f.capture else "",
@@ -211,7 +222,7 @@ def run_review(out: Path, lib, sample: int | None = None, serve=_serve, open_pag
             print("Nothing to review. Run ./mdisk fetch first, if you haven't yet.")
             return 0
         print(f"{len(rows)} pairs to look at: {httpd.page_url}\n"
-              f"Choices are saved as you make them. Press Ctrl-C here when you finish.", flush=True)
+              "Wait for the page to finish saving your choices before pressing Ctrl-C here.", flush=True)
         open_page(httpd.page_url)
         try:
             serve(httpd)

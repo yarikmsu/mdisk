@@ -250,12 +250,14 @@ def _mark(out: Path, pairs: list[Pair], sure: set[str], library_uuids: set[str])
         _write(out, owners | marks | {key: d for key, d in owners.items() if _holds(d, library_uuids)})
 
 
-def choices(out: Path, plans: list[Plan], library: list[LibItem], ledger: Ledger) -> dict[str, str]:
+def choices(out: Path, plans: list[Plan], library: list[LibItem], ledger: Ledger, *,
+            decided: dict[str, Decision] | None = None) -> dict[str, str]:
     """Key → "import", "skip" or "" (waits for the owner), for each downloaded file that isn't done. Looks for
     similar items now, so a file that was never compared can't pass for a new one. Look-alikes among this tool's
     own imports come from the last comparison: new files that were fetched together don't wait for each other."""
     find, by_uuid = Similar(out, library, ledger), {item.uuid: item for item in library}
-    decided = valid_decisions(out, plans, by_uuid, ledger)
+    if decided is None:
+        decided = valid_decisions(out, plans, by_uuid, ledger)
     recovering = set(ledger.details(RECOVERY_PENDING))
     recovery_find = Similar(out, library, ledger, with_ours=True) if recovering else find
     like_ours = {key for key, pair in load_pairs(out).items() if pair.lib_uuid in find.ours and pair.lib_uuid in by_uuid}

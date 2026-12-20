@@ -10,9 +10,11 @@ from mdisk.tables import read_table, write_table
 from ydisk.library import LibItem
 from ydisk.matching import _Index as LibraryIndex
 from ydisk.matching import Match, _classify
+from ydisk.state import Ledger
 
 PLAN_CSV = "plan.csv"
 ACTIONS = {"identical": "fetch", "unreadable": "drive", "new": "fetch", "uncertain": "fetch"}
+PREVIOUS_IMPORT = "same content as a file imported before"
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,10 @@ class Plan:
     action: str  # "copy" (same content as another Cloud file), "fetch" or "drive"
     reason: str
     lib_uuid: str = ""  # the library item it is, or may be
+
+    @property
+    def from_previous_import(self) -> bool:
+        return self.action == "copy" and self.reason == PREVIOUS_IMPORT
 
 
 def _copies(files: list[CloudFile], imported: Collection[str]) -> dict[str, str]:
@@ -32,11 +38,31 @@ def _copies(files: list[CloudFile], imported: Collection[str]) -> dict[str, str]
         if f.kind == "other" or not f.md5 or f.key in imported:
             continue
         if f.key.rpartition("#")[2] in brought:
-            copies[f.key] = "same content as a file imported before"
+            copies[f.key] = PREVIOUS_IMPORT
         elif f.content in seen:
             copies[f.key] = "same content as another Cloud file"
         seen.add(f.content)
     return copies
+
+
+def recorded_imports(ledger: Ledger, present: Collection[str]) -> dict[str, str]:
+    """Finished imports honor intentional deletions. Unfiled items must still be in Photos."""
+    return ledger.details("imported") | {key: uuid for key, uuid in ledger.details("unfiled").items() if uuid in present}
+
+
+def copies_need_library(plans: list[Plan], ledger: Ledger) -> bool:
+    """Only unfinished historical imports need a library check before downloading."""
+    previous = [p.file.key.rpartition("#")[2] for p in plans if p.from_previous_import]
+    return bool(previous) and not set(previous).issubset(key.rpartition("#")[2] for key in ledger.details("imported"))
+
+
+def recheck_copies(plans: list[Plan], library: list[LibItem], ledger: Ledger) -> list[Plan]:
+    """Replan when a saved copy depended on an unfiled item that's gone."""
+    if previous := {p.file.key.rpartition("#")[2] for p in plans if p.from_previous_import}:
+        imported = recorded_imports(ledger, {item.uuid for item in library})
+        if not previous.issubset(key.rpartition("#")[2] for key in imported):
+            return plan([p.file for p in plans], library, imported)
+    return plans
 
 
 def plan(files: list[CloudFile], library: list[LibItem], imported: Collection[str] = frozenset()) -> list[Plan]:

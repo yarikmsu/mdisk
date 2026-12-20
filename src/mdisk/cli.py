@@ -11,7 +11,6 @@ from mdisk.cloud import CloudFile, MdiskError
 from mdisk.locks import one_at_a_time
 from mdisk.status import LEFT_CSV, check, outcomes, save_left
 from ydisk import library, paths
-from ydisk.library import LibItem
 from ydisk.space import human
 from ydisk.state import Ledger
 
@@ -37,7 +36,7 @@ def cmd_list(args) -> int:
     return 0
 
 
-def read_library() -> list[LibItem]:
+def read_library() -> list[photos.PhotoItem]:
     try:
         return photos.load_library()
     except Exception as e:  # osxphotos raises many kinds, such as after a macOS update changed the database
@@ -51,8 +50,9 @@ ACTION_TEXTS = {"copy": "copy of another Cloud file", "fetch": "to download and 
 def cmd_match(args) -> int:
     items = read_library()
     ledger = Ledger(args.out / "state.csv")
-    plans = rules.plan(cloud.load_list(args.out), items, ledger.details("imported") | ledger.details("unfiled"))
-    fetch.reopen_deleted(ledger, {item.uuid for item in items})
+    present = {item.uuid for item in items}
+    plans = rules.plan(cloud.load_list(args.out), items, rules.recorded_imports(ledger, present))
+    fetch.reopen_deleted(ledger, present)
     rules.save_plan(args.out, plans)
     print_totals((ACTION_TEXTS[p.action], p.file) for p in plans)
     return 0
@@ -60,12 +60,15 @@ def cmd_match(args) -> int:
 
 def _compare(out: Path, plans: list[rules.Plan], ledger: Ledger) -> None:
     items = read_library()
+    plans = rules.recheck_copies(plans, items, ledger)
     downloads = [p.file for p in plans if p.action in ("fetch", "drive") and not ledger.done(p.file.key)
                  and not fetch.drive_only(p.file.key, ledger)]
-    importing.recover_interrupted(out, downloads, items, ledger)
+    waiting = importing.for_drive(out, plans, ledger)
+    importing.recover_interrupted(out, downloads, items, ledger, waiting=waiting)
     known = {item.fingerprint: item.uuid for item in items if item.fingerprint}
     untried = [f for f in downloads if not ledger.done(f.key) and not fetch.import_may_have_run(f.key, ledger)]
-    print(f"{fetch.settle_known(out, untried, known, ledger)} files are in Photos already, byte for byte.", flush=True)
+    settled = fetch.settle_known(out, untried, known, ledger, waiting=waiting)
+    print(f"{settled} files are in Photos already, byte for byte.", flush=True)
     pairs = decisions.compare(out, plans, items, pictures.library_pictures, ledger)
     decided = decisions.valid_decisions(out, plans, {item.uuid: item for item in items}, ledger)
     marked = sum(pair.key in decided for pair in pairs)
@@ -76,6 +79,8 @@ def _compare(out: Path, plans: list[rules.Plan], ledger: Ledger) -> None:
 def cmd_fetch(args) -> int:
     ledger = Ledger(args.out / "state.csv")
     plans = rules.load_plan(args.out)
+    if rules.copies_need_library(plans, ledger):
+        plans = rules.recheck_copies(plans, read_library(), ledger)
     fetch.reopen_missing_drive((p.file for p in plans), paths.ICLOUD_DRIVE, ledger)
     wanted = [p.file for p in plans if not ledger.done(p.file.key)
               and (p.action in ("fetch", "drive") or fetch.drive_only(p.file.key, ledger))]

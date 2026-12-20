@@ -11,7 +11,7 @@ from mdisk.cloud import MdiskError, mailru_hash, save_list
 from mdisk.decisions import decide
 from mdisk.fetch import NoRoom, local_copy
 from mdisk.importing import copy_to_drive, run_import, wrong_times
-from mdisk.rules import Plan, save_plan
+from mdisk.rules import Plan, load_plan, save_plan
 from mdisk.status import FINISHED, outcome
 from ydisk import library, paths
 from ydisk.library import ImportResult
@@ -275,6 +275,25 @@ def test_copy_plan_does_not_keep_an_interrupted_import_waiting(tmp_path, lib, le
     assert "interrupted imports need review" not in capsys.readouterr().out
 
 
+def test_import_limit_does_not_report_an_approved_recovery_as_undecided(tmp_path, lib, ledger, capsys):
+    first, = ready(tmp_path, "Camera Uploads/first.JPG", capture=T + timedelta(days=2))
+    content = b"the content of the recovered video"
+    recovering = cloud_file(content, path="Camera Uploads/clip.MOV", kind="video")
+    write(local_copy(tmp_path, recovering), content)
+    save_list(tmp_path, [first, recovering])
+    save_plan(tmp_path, [Plan(f, "fetch", "") for f in (first, recovering)])
+    lib.items = [item(uuid="POSSIBLE", name=recovering.name, size=recovering.size, kind="video", fingerprint=None)]
+    ledger.record(recovering.key, fetch.RECOVERY_PENDING, fetch.RECOVERY_DETAIL)
+    decide(tmp_path, recovering.key, "import", "owner", "POSSIBLE")
+
+    assert run(tmp_path, lib, ledger, limit=1) == 0
+    assert lib.imported == [first.name]
+    assert ledger.status(recovering.key) == fetch.RECOVERY_PENDING
+    assert "interrupted imports need review" not in capsys.readouterr().out
+    assert run(tmp_path, lib, ledger, limit=1) == 0
+    assert lib.imported == [first.name, recovering.name]
+
+
 @pytest.mark.parametrize("matched_existing", [False, True])
 def test_status_reopens_a_missing_drive_copy_through_fetch(tmp_path, lib, ledger, monkeypatch, capsys, matched_existing):
     content = b"A plain text file that belongs in iCloud Drive"
@@ -372,6 +391,56 @@ def test_a_video_this_mac_cannot_play_goes_to_icloud_drive(tmp_path, lib, ledger
     assert run(tmp_path, lib, ledger) == 0
     assert lib.imported == [] and ledger.status(f.key) == "copied"
     assert (paths.ICLOUD_DRIVE / "Mail.ru Cloud/Camera Uploads/a.AVI").exists()
+
+
+@pytest.mark.parametrize("existing_conflict", [False, True])
+def test_an_unplayable_video_keeps_its_drive_destination_after_a_conflict(tmp_path, lib, ledger, monkeypatch,
+                                                                         existing_conflict):
+    f, = ready(tmp_path, "Camera Uploads/clip.AVI", kind="video")
+    dest = paths.ICLOUD_DRIVE / "Mail.ru Cloud" / f.path
+    content = local_copy(tmp_path, f).read_bytes()
+    write(dest, b"another file")
+    if existing_conflict:
+        ledger.record(f.key, "conflict", f"another file is there: {dest}")
+    else:
+        lib.unplayable.add(f.name)
+        assert run(tmp_path, lib, ledger) == 1
+        assert ledger.status(f.key) == fetch.DRIVE_FALLBACK
+    dest.unlink()
+    lib.items = [item(uuid="MATCH", name=f.name, kind="video", size=f.size, fingerprint=content.decode())]
+    monkeypatch.setattr(photos, "load_library", lib.load_library)
+    assert cli.main(["--out", str(tmp_path), "fetch"]) == 0
+    assert run(tmp_path, lib, Ledger(ledger.path)) == 0
+    assert dest.read_bytes() == content and not lib.imported
+
+
+@pytest.mark.parametrize("deleted_when", ["before match", "after match", "never"])
+def test_an_unfiled_photo_keeps_its_album_job_when_the_cloud_file_moves(tmp_path, lib, ledger, monkeypatch,
+                                                                       deleted_when):
+    content = b"a video that was imported before it moved"
+    original = cloud_file(content, path="Trip/clip.MOV", kind="video")
+    moved = cloud_file(content, path="New/clip.MOV", kind="video")
+    ledger.record(original.key, "unfiled", "ORIGINAL")
+    photo = item(uuid="ORIGINAL", name=moved.name, kind="video", size=moved.size, fingerprint=None)
+    lib.items = [] if deleted_when == "before match" else [photo]
+    save_list(tmp_path, [moved])
+    monkeypatch.setattr(photos, "load_library", lib.load_library)
+    assert cli.main(["--out", str(tmp_path), "match"]) == 0
+    assert load_plan(tmp_path)[0].action == ("fetch" if deleted_when == "before match" else "copy")
+    if deleted_when == "never":
+        assert run(tmp_path, lib, Ledger(ledger.path)) == 0
+        assert Ledger(ledger.path).status(original.key) == "imported"
+        assert lib.albums == {ALBUM: ["ORIGINAL"], "Trip": ["ORIGINAL"]} and not lib.imported
+    else:
+        lib.items = []
+        assert cli.main(["--out", str(tmp_path), "status"]) == 0
+        assert "to download" in (tmp_path / "left.csv").read_text()
+        download = fetch.download
+        monkeypatch.setattr(fetch, "download", lambda out, wanted, state: download(
+            out, wanted, state, rclone=gives({moved: content}), free=plenty))
+        assert cli.main(["--out", str(tmp_path), "fetch"]) == 0
+        assert run(tmp_path, lib, Ledger(ledger.path)) == 0
+        assert Ledger(ledger.path).status(moved.key) == "imported" and lib.imported == [moved.name]
 
 
 def test_a_reported_photos_rejection_retries_directly_to_drive(tmp_path, lib, ledger, monkeypatch):
@@ -585,6 +654,85 @@ def test_a_drive_file_in_two_folders_is_copied_once(tmp_path, ledger):
     root.mkdir()
     copy_to_drive(tmp_path, files, root, ledger)
     assert [ledger.status(f.key) for f in files] == ["copied", "exists"]
+
+
+@pytest.mark.parametrize("limit", [None, 1])
+def test_separate_drive_restores_can_share_one_download(tmp_path, lib, ledger, limit):
+    content = b"one revision of the same Readme file"
+    files = [cloud_file(content, path=f"{folder}/Readme.txt", kind="other") for folder in "AB"]
+    destinations = [paths.ICLOUD_DRIVE / f.path for f in files]
+    for f, dest in zip(files, destinations):
+        ledger.record(f.key, "copied", str(dest))
+    fetch.reopen_missing_drive(files, paths.ICLOUD_DRIVE, ledger)
+    save_list(tmp_path, files)
+    save_plan(tmp_path, [Plan(f, "drive", "") for f in files])
+    fetch.download(tmp_path, files, ledger, rclone=gives(dict.fromkeys(files, content)), free=plenty)
+    assert run(tmp_path, lib, ledger, limit=limit) == 0
+    if limit is not None:
+        staged = local_copy(tmp_path, files[1])
+        assert staged.exists() and not staged.samefile(destinations[0])
+        assert run(tmp_path, lib, ledger, limit=limit) == 0
+    assert [dest.read_bytes() for dest in destinations] == [content, content]
+    assert not local_copy(tmp_path, files[0]).exists()
+    destinations[0].write_bytes(b"changed in place")
+    assert destinations[1].read_bytes() == content
+
+
+@pytest.mark.parametrize("photos_state", ["new", "fingerprint during fetch", "fingerprint during apply", "report"])
+@pytest.mark.parametrize("limit", [None, 1])
+def test_photos_and_drive_restore_can_use_one_download(tmp_path, lib, ledger, monkeypatch, photos_state, limit):
+    content = b"the content of the photo, long enough"
+    photo = cloud_file(content, path="Camera Uploads/same.JPG")
+    old = cloud_file(content, path="Old/same.JPG", capture=None)
+    dest = paths.ICLOUD_DRIVE / "Mail.ru Cloud" / old.local_path
+    staged = write(local_copy(tmp_path, photo), content)
+    save_list(tmp_path, [photo, old])
+    save_plan(tmp_path, [Plan(photo, "fetch", ""), Plan(old, "copy", "same content as another Cloud file")])
+    fetch.note_drive_restore(old.key, dest, ledger)
+    if photos_state.startswith("fingerprint"):
+        lib.items = [item(uuid="KNOWN", fingerprint=content.decode())]
+    if photos_state == "fingerprint during fetch":
+        monkeypatch.setattr(photos, "load_library", lib.load_library)
+        cli._compare(tmp_path, load_plan(tmp_path), ledger)
+        assert staged.exists()
+    if photos_state == "report":
+        lib.items = [item(uuid="FROM-REPORT", fingerprint=None)]
+        ledger.record(photo.key, IMPORTING)
+        write(tmp_path / "photos/reports/batch-interrupted.json",
+              json.dumps([{"filepath": str(staged.resolve()), "uuid": "FROM-REPORT", "imported": True}]).encode())
+
+    assert run(tmp_path, lib, ledger, limit=limit) == 0
+    if photos_state == "new" and limit is not None:
+        assert staged.exists() and not dest.exists()
+        assert run(tmp_path, lib, ledger, limit=limit) == 0
+    assert ledger.in_photos(photo.key) and dest.read_bytes() == content
+    assert not staged.exists()
+
+
+def test_a_drive_restore_keeps_the_download_for_an_undecided_photo(tmp_path, lib, ledger):
+    content = b"the content of the photo, long enough"
+    photo = cloud_file(content, path="Camera Uploads/same.JPG")
+    old = cloud_file(content, path="Old/same.JPG", capture=None)
+    dest = paths.ICLOUD_DRIVE / "Mail.ru Cloud" / old.local_path
+    staged = write(local_copy(tmp_path, photo), content)
+    save_list(tmp_path, [photo, old])
+    save_plan(tmp_path, [Plan(photo, "fetch", ""), Plan(old, "copy", "same content as another Cloud file")])
+    fetch.note_drive_restore(old.key, dest, ledger)
+    lib.items = [item(uuid="SIMILAR", fingerprint=None)]
+
+    assert run(tmp_path, lib, ledger) == 0
+    assert lib.imported == [] and dest.read_bytes() == staged.read_bytes() == content
+    decide(tmp_path, photo.key, "import", "owner", "SIMILAR")
+    assert run(tmp_path, lib, ledger) == 0
+    assert lib.imported == [photo.name] and not staged.exists()
+
+
+def test_drive_copy_leaves_the_download_if_there_is_no_room_for_an_independent_copy(tmp_path, ledger):
+    f, = ready(tmp_path, "map.kmz", action="drive", kind="other")
+    root = paths.ICLOUD_DRIVE
+    with pytest.raises(NoRoom, match="copy map.kmz to iCloud Drive"):
+        copy_to_drive(tmp_path, [f], root, ledger, free=lambda path: (1000 * GB, 15 * GB))
+    assert list(root.iterdir()) == [] and local_copy(tmp_path, f).is_file()
 
 
 @pytest.mark.parametrize("path", ["Work.nosync/plan.zip", "Trip/Thumbs.db"])
