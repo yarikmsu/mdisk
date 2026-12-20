@@ -1,0 +1,35 @@
+[project]
+name = "mdisk"
+version = "0.1.0"
+description = "Bring what a Mail.ru Cloud account has and iCloud lacks into iCloud Photos and iCloud Drive"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "ydisk",
+    "pillow>=13.0.0",
+    "pyobjc-framework-Cocoa>=12.2",
+    "pyobjc-framework-Quartz>=12.2",
+    "pyobjc-framework-avfoundation>=12.2",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mdisk"]
+
+[tool.uv]
+# The version ydisk pins can't read the Photos library of macOS 27.3
+override-dependencies = ["osxphotos==0.78.3"]
+
+[tool.uv.sources]
+# Pinned to a commit: later work on ydisk must not change this tool
+ydisk = { git = "https://github.com/yarikmsu/yandex-disk-transfer.git", rev = "27b09f9fc757aecc7982c1cf440d054857874d8c" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
